@@ -13,7 +13,6 @@ use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
 use whatsapp_rust_ureq_http_client::UreqHttpClient;
 use wacore::types::events::Event;
-use wacore::client::context::SendContextResolver; // Import trait untuk resolve_group_info
 use whatsapp_rust::Client as WhatsappClient;
 use wacore_binary::jid::Jid;
 use waproto::whatsapp as wa;
@@ -47,6 +46,8 @@ struct ChatMessage {
     media_path: Option<String>,
     #[serde(rename = "mediaInfo")]
     media_info: Option<MediaInfo>,
+    #[serde(rename = "linkPreview")]
+    link_preview: Option<serde_json::Value>,  // Link preview data
     #[serde(rename = "senderName")]
     sender_name: Option<String>,  // Nama pengirim untuk grup
     #[serde(rename = "senderJid")]
@@ -202,14 +203,19 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                 let group_jid = conv.id.clone();
                                 if let Some(ref name) = conv.name {
                                     if !name.is_empty() {
-                                        let mut group_names = state_group_names_inner.lock().unwrap();
-                                        group_names.insert(group_jid.clone(), name.clone());
-                                        println!(">>> JoinedGroup - Cached group name: {} -> {}", group_jid, name);
+                                        // Cache group name
+                                        {
+                                            let mut group_names = state_group_names_inner.lock().unwrap();
+                                            group_names.insert(group_jid.clone(), name.clone());
+                                            println!(">>> JoinedGroup - Cached group name: {} -> {}", group_jid, name);
+                                        }
 
-                                        // Also update existing chat entry if exists
-                                        let mut chats = state_chats_inner.lock().unwrap();
-                                        if let Some(chat) = chats.get_mut(&group_jid) {
-                                            chat.name = name.clone();
+                                        // Update existing chat entry if exists (separate lock)
+                                        {
+                                            let mut chats = state_chats_inner.lock().unwrap();
+                                            if let Some(chat) = chats.get_mut(&group_jid) {
+                                                chat.name = name.clone();
+                                            }
                                         }
                                     }
                                 }
@@ -253,10 +259,28 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                             println!("=== END DEBUG ===");
 
                             // Determine media type, text, and media info
-                            let (text, media_type, media_url, media_info) = if let Some(ref conversation) = msg.conversation {
-                                (conversation.clone(), None, None, None)
+                            let (text, media_type, media_url, media_info, link_preview) = if let Some(ref conversation) = msg.conversation {
+                                (conversation.clone(), None, None, None, None)
                             } else if let Some(ref ext) = msg.extended_text_message {
-                                (ext.text.clone().unwrap_or_else(|| "[Link]".to_string()), None, None, None)
+                                let text_content = ext.text.clone().unwrap_or_else(|| "[Link]".to_string());
+
+                                // Extract link preview data
+                                let preview = if ext.matched_text.is_some() || ext.title.is_some() {
+                                    let thumbnail_base64 = ext.jpeg_thumbnail.as_ref().map(|bytes| {
+                                        format!("data:image/jpeg;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
+                                    });
+                                    Some(serde_json::json!({
+                                        "url": ext.matched_text.clone(),
+                                        "title": ext.title.clone(),
+                                        "description": ext.description.clone(),
+                                        "thumbnail": thumbnail_base64,
+                                        "matchedText": ext.matched_text.clone()
+                                    }))
+                                } else {
+                                    None
+                                };
+
+                                (text_content, Some("link".to_string()), None, None, preview)
                             } else if let Some(ref img) = msg.image_message {
                                 let caption = img.caption.clone().unwrap_or_default();
                                 let text = if caption.is_empty() { "📷 Foto".to_string() } else { format!("📷 {}", caption) };
@@ -272,7 +296,7 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                     file_length: img.file_length,
                                     mimetype: img.mimetype.clone(),
                                 };
-                                (text, Some("image".to_string()), thumbnail_base64, Some(info))
+                                (text, Some("image".to_string()), thumbnail_base64, Some(info), None)
                             } else if let Some(ref vid) = msg.video_message {
                                 let caption = vid.caption.clone().unwrap_or_default();
                                 let text = if caption.is_empty() { "🎥 Video".to_string() } else { format!("🎥 {}", caption) };
@@ -288,7 +312,7 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                     file_length: vid.file_length,
                                     mimetype: vid.mimetype.clone(),
                                 };
-                                (text, Some("video".to_string()), thumbnail_base64, Some(info))
+                                (text, Some("video".to_string()), thumbnail_base64, Some(info), None)
                             } else if let Some(ref audio) = msg.audio_message {
                                 let info = MediaInfo {
                                     url: audio.url.clone(),
@@ -299,7 +323,7 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                     file_length: audio.file_length,
                                     mimetype: audio.mimetype.clone(),
                                 };
-                                ("🎵 Audio".to_string(), Some("audio".to_string()), None, Some(info))
+                                ("🎵 Audio".to_string(), Some("audio".to_string()), None, Some(info), None)
                             } else if let Some(ref doc) = msg.document_message {
                                 let filename = doc.file_name.clone().unwrap_or_else(|| "Dokumen".to_string());
                                 let info = MediaInfo {
@@ -311,7 +335,7 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                     file_length: doc.file_length,
                                     mimetype: doc.mimetype.clone(),
                                 };
-                                (format!("📄 {}", filename), Some("document".to_string()), None, Some(info))
+                                (format!("📄 {}", filename), Some("document".to_string()), None, Some(info), None)
                             } else if let Some(ref sticker) = msg.sticker_message {
                                 let thumbnail_base64 = sticker.png_thumbnail.as_ref().map(|bytes| {
                                     format!("data:image/png;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
@@ -325,15 +349,15 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                     file_length: sticker.file_length,
                                     mimetype: sticker.mimetype.clone(),
                                 };
-                                ("🎭 Sticker".to_string(), Some("sticker".to_string()), thumbnail_base64, Some(info))
+                                ("🎭 Sticker".to_string(), Some("sticker".to_string()), thumbnail_base64, Some(info), None)
                             } else if msg.contact_message.is_some() {
-                                ("👤 Kontak".to_string(), Some("contact".to_string()), None, None)
+                                ("👤 Kontak".to_string(), Some("contact".to_string()), None, None, None)
                             } else if msg.location_message.is_some() {
-                                ("📍 Lokasi".to_string(), Some("location".to_string()), None, None)
+                                ("📍 Lokasi".to_string(), Some("location".to_string()), None, None, None)
                             } else if msg.poll_creation_message.is_some() {
-                                ("📊 Poll".to_string(), Some("poll".to_string()), None, None)
+                                ("📊 Poll".to_string(), Some("poll".to_string()), None, None, None)
                             } else {
-                                ("[Pesan tidak didukung]".to_string(), None, None, None)
+                                ("[Pesan tidak didukung]".to_string(), None, None, None, None)
                             };
 
                             // Debug: print hasil text
@@ -452,6 +476,7 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                 media_url: media_url,
                                 media_path: None,
                                 media_info: media_info,
+                                link_preview: link_preview,
                                 sender_name: sender_name.clone(),
                                 sender_jid: if is_group { Some(sender_jid_normalized.clone()) } else { None },
                             };
@@ -615,6 +640,7 @@ async fn send_message(state: State<'_, WhatsappState>, jid: String, text: String
                     media_url: None,
                     media_path: None,
                     media_info: None,
+                    link_preview: None,
                     sender_name: None,
                     sender_jid: None,
                 });
@@ -787,6 +813,8 @@ fn expand_media_key(media_key: &[u8], media_type: &str) -> Result<Vec<u8>, Strin
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
+    .plugin(tauri_plugin_dialog::init())
+    .plugin(tauri_plugin_fs::init())
     .manage(WhatsappState {
         client: Arc::new(Mutex::new(None)),
         chats: Arc::new(Mutex::new(HashMap::new())),

@@ -3,8 +3,18 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Send, Phone, Video, MoreVertical, X, Download, Loader2 } from "lucide-react";
+import { Send, Phone, Video, MoreVertical, X, Download, Loader2, MapPin } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
+import { writeFile } from "@tauri-apps/plugin-fs";
+
+interface LinkPreview {
+  url?: string;
+  title?: string;
+  description?: string;
+  thumbnail?: string;
+  matchedText?: string;
+}
 
 interface Message {
   id: string;
@@ -15,6 +25,9 @@ interface Message {
   mediaUrl?: string;
   mediaPath?: string;
   mediaInfo?: any;
+  linkPreview?: LinkPreview;
+  senderName?: string;  // Nama pengirim untuk grup
+  senderJid?: string;   // JID pengirim untuk grup
 }
 
 interface ChatWindowProps {
@@ -45,6 +58,10 @@ export function ChatWindow({ chatId, chatName }: ChatWindowProps) {
                   time: msg.time || "",
                   mediaType: msg.mediaType || null,
                   mediaUrl: msg.mediaUrl || null,
+                  mediaInfo: msg.mediaInfo || null,
+                  linkPreview: msg.linkPreview || null,
+                  senderName: msg.senderName || null,
+                  senderJid: msg.senderJid || null,
               }));
 
               setMessages(backendMsgs);
@@ -85,13 +102,33 @@ export function ChatWindow({ chatId, chatName }: ChatWindowProps) {
     }
   };
 
-  const handleDownload = (dataUrl: string, filename: string) => {
-    const link = document.createElement('a');
-    link.href = dataUrl;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const handleDownload = async (dataUrl: string, filename: string) => {
+    try {
+      // Buka dialog "Save As"
+      const filePath = await save({
+        defaultPath: filename,
+        filters: [
+          { name: "Images", extensions: ["jpg", "jpeg", "png", "webp", "gif"] },
+          { name: "All Files", extensions: ["*"] }
+        ]
+      });
+
+      if (filePath) {
+        // Convert base64 data URL ke bytes
+        const base64Data = dataUrl.split(",")[1];
+        const binaryString = atob(base64Data);
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) {
+          bytes[i] = binaryString.charCodeAt(i);
+        }
+
+        // Simpan file
+        await writeFile(filePath, bytes);
+        console.log("File saved to:", filePath);
+      }
+    } catch (err) {
+      console.error("Failed to save file:", err);
+    }
   };
 
   const handleImageClick = async (msg: Message) => {
@@ -199,12 +236,19 @@ export function ChatWindow({ chatId, chatName }: ChatWindowProps) {
                 className={`flex ${msg.isMe ? "justify-end" : "justify-start"}`}
                 >
                 <div
-                    className={`max-w-[70%] rounded-lg p-3 ${
+                    className={`max-w-[50%] rounded-lg p-3 ${
                     msg.isMe
                         ? "bg-primary text-primary-foreground rounded-tr-none"
                         : "bg-background border rounded-tl-none"
                     }`}
                 >
+                    {/* Nama pengirim untuk grup (hanya tampil jika bukan pesan sendiri) */}
+                    {msg.senderName && !msg.isMe && (
+                      <p className="text-xs font-semibold text-primary mb-1">
+                        {msg.senderName}
+                      </p>
+                    )}
+
                     {/* Tampilkan gambar jika ada - klik untuk preview */}
                     {msg.mediaUrl && (msg.mediaType === "image" || msg.mediaType === "video" || msg.mediaType === "sticker") && (
                       <img
@@ -215,7 +259,121 @@ export function ChatWindow({ chatId, chatName }: ChatWindowProps) {
                         onClick={() => handleImageClick(msg)}
                       />
                     )}
-                    <p className="text-sm">{msg.text}</p>
+
+                    {/* Link Preview - WhatsApp Web Style */}
+                    {msg.linkPreview && (msg.linkPreview.title || msg.linkPreview.description || msg.linkPreview.thumbnail) && (() => {
+                      const url = msg.linkPreview.url || msg.linkPreview.matchedText || "";
+                      const isGoogleMaps = url.includes("maps.google") || url.includes("goo.gl/maps") || url.includes("google.com/maps");
+                      const hasThumbnail = !!msg.linkPreview.thumbnail;
+
+                      // Determine layout: Google Maps or small/no thumbnail = horizontal, otherwise vertical
+                      const isHorizontal = isGoogleMaps || !hasThumbnail;
+
+                      const getDomain = () => {
+                        try {
+                          return new URL(url).hostname.replace("www.", "");
+                        } catch {
+                          return url;
+                        }
+                      };
+
+                      return (
+                        <a
+                          href={url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="block mb-2 no-underline"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div
+                            className={`overflow-hidden w-full ${
+                              msg.isMe ? "bg-black/5" : "bg-white/5 dark:bg-black/10"
+                            } ${isHorizontal ? "flex rounded-lg" : "rounded-lg"}`}
+                          >
+                            {/* Horizontal Layout (Google Maps atau tanpa thumbnail besar) */}
+                            {isHorizontal ? (
+                              <>
+                                {/* Left: Thumbnail atau Map Icon */}
+                                <div className="w-[90px] h-[90px] flex-shrink-0 bg-muted/30 flex items-center justify-center">
+                                  {isGoogleMaps ? (
+                                    <div className="w-full h-full flex items-center justify-center bg-green-600/20">
+                                      <MapPin className={`h-8 w-8 ${msg.isMe ? "text-white/70" : "text-green-600"}`} />
+                                    </div>
+                                  ) : hasThumbnail ? (
+                                    <img
+                                      src={msg.linkPreview.thumbnail}
+                                      alt=""
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className={`text-2xl ${msg.isMe ? "text-white/40" : "text-muted-foreground"}`}>🔗</div>
+                                  )}
+                                </div>
+                                {/* Right: Content */}
+                                <div className="flex-1 p-2 min-w-0 flex flex-col justify-center">
+                                  {msg.linkPreview.title && (
+                                    <p className={`text-[13px] font-bold leading-[17px] line-clamp-2 ${
+                                      msg.isMe ? "text-white" : "text-foreground"
+                                    }`}>
+                                      {msg.linkPreview.title}
+                                    </p>
+                                  )}
+                                  {msg.linkPreview.description && (
+                                    <p className={`text-[12px] leading-[15px] line-clamp-2 mt-0.5 ${
+                                      msg.isMe ? "text-white/60" : "text-muted-foreground"
+                                    }`}>
+                                      {msg.linkPreview.description}
+                                    </p>
+                                  )}
+                                  <p className={`text-[11px] leading-[14px] mt-1 uppercase tracking-wide truncate ${
+                                    msg.isMe ? "text-white/50" : "text-muted-foreground/70"
+                                  }`}>
+                                    {getDomain()}
+                                  </p>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                {/* Vertical Layout - Thumbnail di atas full-width */}
+                                {hasThumbnail && (
+                                  <div className="w-full">
+                                    <img
+                                      src={msg.linkPreview.thumbnail}
+                                      alt=""
+                                      className="w-full h-[140px] object-cover rounded-t-lg"
+                                    />
+                                  </div>
+                                )}
+                                {/* Content di bawah */}
+                                <div className="px-3 py-2">
+                                  {msg.linkPreview.title && (
+                                    <p className={`text-[13px] font-bold leading-[17px] line-clamp-2 ${
+                                      msg.isMe ? "text-white" : "text-foreground"
+                                    }`}>
+                                      {msg.linkPreview.title}
+                                    </p>
+                                  )}
+                                  {msg.linkPreview.description && (
+                                    <p className={`text-[12px] leading-[15px] line-clamp-3 mt-1 ${
+                                      msg.isMe ? "text-white/60" : "text-muted-foreground"
+                                    }`}>
+                                      {msg.linkPreview.description}
+                                    </p>
+                                  )}
+                                  <p className={`text-[11px] leading-[14px] mt-1.5 uppercase tracking-wide truncate ${
+                                    msg.isMe ? "text-white/50" : "text-muted-foreground/70"
+                                  }`}>
+                                    {getDomain()}
+                                  </p>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        </a>
+                      );
+                    })()}
+
+                    <p className="text-sm whitespace-pre-wrap break-words">{msg.text}</p>
                     <p className={`text-[10px] mt-1 text-right ${msg.isMe ? "text-primary-foreground/70" : "text-muted-foreground"}`}>
                     {msg.time}
                     </p>
