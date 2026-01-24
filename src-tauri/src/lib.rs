@@ -1,34 +1,114 @@
 use serde_json::json;
+use std::collections::HashMap;
+use std::env;
+use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use dotenv::dotenv;
+use tauri::{State, Emitter};
+use std::fs;
+use std::io::Write;
+
+use whatsapp_rust::bot::Bot;
+use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+use whatsapp_rust_ureq_http_client::UreqHttpClient;
+use wacore::types::events::Event;
+use wacore::client::context::SendContextResolver; // Import trait untuk resolve_group_info
+use whatsapp_rust::Client as WhatsappClient;
+use wacore_binary::jid::Jid;
+use waproto::whatsapp as wa;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct MediaInfo {
+    url: Option<String>,
+    direct_path: Option<String>,
+    media_key: Option<Vec<u8>>,
+    file_sha256: Option<Vec<u8>>,
+    file_enc_sha256: Option<Vec<u8>>,
+    file_length: Option<u64>,
+    mimetype: Option<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ChatMessage {
+    id: String,
+    text: String,
+    #[serde(rename = "isMe")]
+    is_me: bool,
+    time: String,
+    timestamp: u64,
+    #[serde(rename = "isRead")]
+    is_read: bool,
+    #[serde(rename = "mediaType")]
+    media_type: Option<String>,
+    #[serde(rename = "mediaUrl")]
+    media_url: Option<String>,
+    #[serde(rename = "mediaPath")]
+    media_path: Option<String>,
+    #[serde(rename = "mediaInfo")]
+    media_info: Option<MediaInfo>,
+    #[serde(rename = "senderName")]
+    sender_name: Option<String>,  // Nama pengirim untuk grup
+    #[serde(rename = "senderJid")]
+    sender_jid: Option<String>,   // JID pengirim untuk grup
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ChatData {
+    id: String,
+    name: String,
+    #[serde(rename = "lastMessage")]
+    last_message: String,
+    time: String,
+    #[serde(rename = "unreadCount")]
+    unread_count: u32,
+    messages: Vec<ChatMessage>,
+    timestamp: u64,
+    #[serde(rename = "isGroup")]
+    is_group: bool,
+}
+
+struct WhatsappState {
+    client: Arc<Mutex<Option<Arc<WhatsappClient>>>>,
+    chats: Arc<Mutex<HashMap<String, ChatData>>>,
+    group_names: Arc<Mutex<HashMap<String, String>>>, // Cache nama grup
+}
 
 #[tauri::command]
 async fn send_login_code(phone: String) -> Result<String, String> {
     println!("Sending login code to {}", phone);
-    
-    // In a real app, generate a random code and store it in a DB/Redis with expiration.
-    // Here we use a fixed code "123456" for demonstration.
+    dotenv().ok();
+
     let code = "123456"; 
+    let api_key = env::var("WAPISENDER_API_KEY").unwrap_or_else(|_| "72E37DA8-2301-424D-BC01-FDDE08F0C847".to_string());
+    let device_key = env::var("WAPISENDER_DEVICE_KEY").unwrap_or_else(|_| "DMU4AO".to_string());
+    let message = format!("Your Omni Channel login code is: {}", code);
+    let url = "https://wapisender.id/api/v5/message/text";
 
     let client = reqwest::Client::new();
-    let res = client.post("http://localhost:3001/send-otp")
-        .json(&json!({
-            "phone": phone,
-            "code": code
-        }))
+    let body = json!({
+        "api_key": api_key,
+        "device_key": device_key,
+        "destination": phone,
+        "message": message
+    });
+
+    let res = client.post(url)
+        .json(&body)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Request failed: {}", e))?;
 
     if res.status().is_success() {
         Ok("Code sent via WhatsApp".to_string())
     } else {
-        Err(format!("Sidecar error: {}", res.status()))
+        Err(format!("Gateway error: {}", res.status()))
     }
 }
 
 #[tauri::command]
 fn verify_login_code(phone: String, code: String) -> Result<bool, String> {
     println!("Verifying code {} for {}", code, phone);
-    // Mock verification
     if code == "123456" {
         Ok(true)
     } else {
@@ -36,10 +116,692 @@ fn verify_login_code(phone: String, code: String) -> Result<bool, String> {
     }
 }
 
+// --- Native WhatsApp Commands ---
+
+#[tauri::command]
+async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHandle) -> Result<String, String> {
+    println!("Initializing Native Rust WhatsApp Session...");
+    
+    if state.client.lock().unwrap().is_some() {
+        return Ok("Session already initialized".to_string());
+    }
+
+    let state_client = state.client.clone();
+    let state_chats = state.chats.clone();
+    let state_group_names = state.group_names.clone();
+    let app_handle_clone = app_handle.clone();
+
+    tokio::spawn(async move {
+        // Use absolute path in user's app data directory
+        let db_path = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("omni-channel")
+            .join("whatsapp.db");
+
+        // Create directory if it doesn't exist
+        if let Some(parent) = db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let db_path_str = db_path.to_string_lossy().to_string();
+        println!("Opening database at {}", db_path_str);
+
+        let backend = match SqliteStore::new(&db_path_str).await {
+            Ok(b) => Arc::new(b),
+            Err(e) => {
+                println!("CRITICAL: Failed to initialize database: {}", e);
+                let _ = app_handle_clone.emit("session_status", format!("error: {}", e));
+                return;
+            }
+        };
+
+        println!("Database opened successfully. Building bot...");
+
+        // Clone untuk digunakan di dalam closure on_event
+        let app_handle_for_event = app_handle_clone.clone();
+
+        let bot_builder = Bot::builder()
+            .with_backend(backend)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(UreqHttpClient::new())
+            .on_event(move |event, client| {
+                let app = app_handle_for_event.clone();
+                let state_client_inner = state_client.clone();
+                let state_chats_inner = state_chats.clone();
+                let state_group_names_inner = state_group_names.clone();
+
+                async move {
+                    match event {
+                        Event::PairingQrCode { code, .. } => {
+                            println!("QR Code received");
+                            let _ = app.emit("qr_code", code);
+                        }
+                        Event::Connected(_) => {
+                            println!("WhatsApp Connected!");
+                            // Simpan client saat connected
+                            {
+                                let mut lock = state_client_inner.lock().unwrap();
+                                *lock = Some(client.clone());
+                                println!(">>> Client saved to state");
+                            }
+                            let _ = app.emit("session_status", "connected");
+                        }
+                        Event::Disconnected(_) => {
+                            println!("WhatsApp Disconnected");
+                            // Clear client saat disconnected
+                            {
+                                let mut lock = state_client_inner.lock().unwrap();
+                                *lock = None;
+                                println!(">>> Client cleared from state");
+                            }
+                            let _ = app.emit("session_status", "disconnected");
+                        }
+                        Event::JoinedGroup(lazy_conv) => {
+                            // Extract group name when joining a group
+                            if let Some(conv) = lazy_conv.get() {
+                                let group_jid = conv.id.clone();
+                                if let Some(ref name) = conv.name {
+                                    if !name.is_empty() {
+                                        let mut group_names = state_group_names_inner.lock().unwrap();
+                                        group_names.insert(group_jid.clone(), name.clone());
+                                        println!(">>> JoinedGroup - Cached group name: {} -> {}", group_jid, name);
+
+                                        // Also update existing chat entry if exists
+                                        let mut chats = state_chats_inner.lock().unwrap();
+                                        if let Some(chat) = chats.get_mut(&group_jid) {
+                                            chat.name = name.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Event::HistorySync(history) => {
+                            // Extract group names from history sync conversations
+                            for conv in &history.conversations {
+                                let jid = conv.id.clone();
+                                if jid.contains("@g.us") {
+                                    if let Some(ref name) = conv.name {
+                                        if !name.is_empty() {
+                                            let mut group_names = state_group_names_inner.lock().unwrap();
+                                            group_names.insert(jid.clone(), name.clone());
+                                            println!(">>> HistorySync - Cached group name: {} -> {}", jid, name);
+
+                                            // Also update existing chat entry if exists
+                                            drop(group_names);
+                                            let mut chats = state_chats_inner.lock().unwrap();
+                                            if let Some(chat) = chats.get_mut(&jid) {
+                                                chat.name = name.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Event::Message(msg, info) => {
+                            // Filter: Skip status/broadcast messages
+                            let chat_jid_raw = info.source.chat.to_string();
+                            if chat_jid_raw.contains("status@broadcast") || chat_jid_raw.contains("@broadcast") {
+                                println!(">>> Skipping status/broadcast message");
+                                return;
+                            }
+
+                            // Debug: print full message structure
+                            println!("=== MESSAGE DEBUG ===");
+                            println!("From: {}", info.source.sender);
+                            println!("Chat: {}", chat_jid_raw);
+                            println!("conversation: {:?}", msg.conversation);
+                            println!("=== END DEBUG ===");
+
+                            // Determine media type, text, and media info
+                            let (text, media_type, media_url, media_info) = if let Some(ref conversation) = msg.conversation {
+                                (conversation.clone(), None, None, None)
+                            } else if let Some(ref ext) = msg.extended_text_message {
+                                (ext.text.clone().unwrap_or_else(|| "[Link]".to_string()), None, None, None)
+                            } else if let Some(ref img) = msg.image_message {
+                                let caption = img.caption.clone().unwrap_or_default();
+                                let text = if caption.is_empty() { "📷 Foto".to_string() } else { format!("📷 {}", caption) };
+                                let thumbnail_base64 = img.jpeg_thumbnail.as_ref().map(|bytes| {
+                                    format!("data:image/jpeg;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
+                                });
+                                let info = MediaInfo {
+                                    url: img.url.clone(),
+                                    direct_path: img.direct_path.clone(),
+                                    media_key: img.media_key.clone(),
+                                    file_sha256: img.file_sha256.clone(),
+                                    file_enc_sha256: img.file_enc_sha256.clone(),
+                                    file_length: img.file_length,
+                                    mimetype: img.mimetype.clone(),
+                                };
+                                (text, Some("image".to_string()), thumbnail_base64, Some(info))
+                            } else if let Some(ref vid) = msg.video_message {
+                                let caption = vid.caption.clone().unwrap_or_default();
+                                let text = if caption.is_empty() { "🎥 Video".to_string() } else { format!("🎥 {}", caption) };
+                                let thumbnail_base64 = vid.jpeg_thumbnail.as_ref().map(|bytes| {
+                                    format!("data:image/jpeg;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
+                                });
+                                let info = MediaInfo {
+                                    url: vid.url.clone(),
+                                    direct_path: vid.direct_path.clone(),
+                                    media_key: vid.media_key.clone(),
+                                    file_sha256: vid.file_sha256.clone(),
+                                    file_enc_sha256: vid.file_enc_sha256.clone(),
+                                    file_length: vid.file_length,
+                                    mimetype: vid.mimetype.clone(),
+                                };
+                                (text, Some("video".to_string()), thumbnail_base64, Some(info))
+                            } else if let Some(ref audio) = msg.audio_message {
+                                let info = MediaInfo {
+                                    url: audio.url.clone(),
+                                    direct_path: audio.direct_path.clone(),
+                                    media_key: audio.media_key.clone(),
+                                    file_sha256: audio.file_sha256.clone(),
+                                    file_enc_sha256: audio.file_enc_sha256.clone(),
+                                    file_length: audio.file_length,
+                                    mimetype: audio.mimetype.clone(),
+                                };
+                                ("🎵 Audio".to_string(), Some("audio".to_string()), None, Some(info))
+                            } else if let Some(ref doc) = msg.document_message {
+                                let filename = doc.file_name.clone().unwrap_or_else(|| "Dokumen".to_string());
+                                let info = MediaInfo {
+                                    url: doc.url.clone(),
+                                    direct_path: doc.direct_path.clone(),
+                                    media_key: doc.media_key.clone(),
+                                    file_sha256: doc.file_sha256.clone(),
+                                    file_enc_sha256: doc.file_enc_sha256.clone(),
+                                    file_length: doc.file_length,
+                                    mimetype: doc.mimetype.clone(),
+                                };
+                                (format!("📄 {}", filename), Some("document".to_string()), None, Some(info))
+                            } else if let Some(ref sticker) = msg.sticker_message {
+                                let thumbnail_base64 = sticker.png_thumbnail.as_ref().map(|bytes| {
+                                    format!("data:image/png;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
+                                });
+                                let info = MediaInfo {
+                                    url: sticker.url.clone(),
+                                    direct_path: sticker.direct_path.clone(),
+                                    media_key: sticker.media_key.clone(),
+                                    file_sha256: sticker.file_sha256.clone(),
+                                    file_enc_sha256: sticker.file_enc_sha256.clone(),
+                                    file_length: sticker.file_length,
+                                    mimetype: sticker.mimetype.clone(),
+                                };
+                                ("🎭 Sticker".to_string(), Some("sticker".to_string()), thumbnail_base64, Some(info))
+                            } else if msg.contact_message.is_some() {
+                                ("👤 Kontak".to_string(), Some("contact".to_string()), None, None)
+                            } else if msg.location_message.is_some() {
+                                ("📍 Lokasi".to_string(), Some("location".to_string()), None, None)
+                            } else if msg.poll_creation_message.is_some() {
+                                ("📊 Poll".to_string(), Some("poll".to_string()), None, None)
+                            } else {
+                                ("[Pesan tidak didukung]".to_string(), None, None, None)
+                            };
+
+                            // Debug: print hasil text
+                            println!(">>> EXTRACTED TEXT: {}", text);
+
+                            // Determine chat JID and sender info
+                            // Untuk grup: gunakan chat JID (grup), simpan sender sebagai info
+                            // Untuk personal: gunakan sender JID
+                            let raw_sender_jid = info.source.sender.to_string();
+                            let chat_jid_raw = info.source.chat.to_string();
+
+                            // Check if this is a group message
+                            let is_group = chat_jid_raw.contains("@g.us");
+
+                            // Normalize JID - hapus device ID
+                            let normalize_jid = |jid: &str| -> String {
+                                if jid.contains(':') && jid.contains('@') {
+                                    let parts: Vec<&str> = jid.split('@').collect();
+                                    if parts.len() == 2 {
+                                        let phone = parts[0].split(':').next().unwrap_or(parts[0]);
+                                        format!("{}@{}", phone, parts[1])
+                                    } else {
+                                        jid.to_string()
+                                    }
+                                } else {
+                                    jid.to_string()
+                                }
+                            };
+
+                            let chat_jid = normalize_jid(&chat_jid_raw);
+                            let sender_jid_normalized = normalize_jid(&raw_sender_jid);
+
+                            // Try to get group name from context_info in various message types
+                            let group_name_from_msg = if is_group {
+                                // Check all message types that might have context_info with group_subject
+                                msg.extended_text_message.as_ref()
+                                    .and_then(|m| m.context_info.as_ref())
+                                    .and_then(|ctx| ctx.group_subject.clone())
+                                    .or_else(|| {
+                                        msg.image_message.as_ref()
+                                            .and_then(|m| m.context_info.as_ref())
+                                            .and_then(|ctx| ctx.group_subject.clone())
+                                    })
+                                    .or_else(|| {
+                                        msg.video_message.as_ref()
+                                            .and_then(|m| m.context_info.as_ref())
+                                            .and_then(|ctx| ctx.group_subject.clone())
+                                    })
+                                    .or_else(|| {
+                                        msg.audio_message.as_ref()
+                                            .and_then(|m| m.context_info.as_ref())
+                                            .and_then(|ctx| ctx.group_subject.clone())
+                                    })
+                                    .or_else(|| {
+                                        msg.document_message.as_ref()
+                                            .and_then(|m| m.context_info.as_ref())
+                                            .and_then(|ctx| ctx.group_subject.clone())
+                                    })
+                                    .or_else(|| {
+                                        msg.sticker_message.as_ref()
+                                            .and_then(|m| m.context_info.as_ref())
+                                            .and_then(|ctx| ctx.group_subject.clone())
+                                    })
+                                    .or_else(|| {
+                                        msg.contact_message.as_ref()
+                                            .and_then(|m| m.context_info.as_ref())
+                                            .and_then(|ctx| ctx.group_subject.clone())
+                                    })
+                            } else {
+                                None
+                            };
+
+                            // Update group name cache if found
+                            if let Some(ref name) = group_name_from_msg {
+                                let mut group_names = state_group_names_inner.lock().unwrap();
+                                group_names.insert(chat_jid.clone(), name.clone());
+                                println!(">>> Cached group name: {} -> {}", chat_jid, name);
+                            }
+
+                            // Get group name from cache or use default
+                            let cached_group_name = {
+                                let group_names = state_group_names_inner.lock().unwrap();
+                                group_names.get(&chat_jid).cloned()
+                            };
+
+                            // Use cached group name or fallback to default
+                            // Note: GroupInfo from wacore only has participants and addressing_mode, no name field
+                            let final_group_name: Option<String> = cached_group_name.clone();
+
+                            println!(">>> CHAT JID: {} (is_group: {})", chat_jid, is_group);
+                            println!(">>> GROUP NAME: {:?}", final_group_name);
+
+                            let is_me = info.source.is_from_me;
+                            let timestamp = chrono::Utc::now().timestamp() as u64;
+                            let time_str = chrono::Local::now().format("%H:%M").to_string();
+
+                            // Untuk grup, simpan nama pengirim
+                            let sender_name = if is_group && !is_me {
+                                Some(if !info.push_name.is_empty() {
+                                    info.push_name.clone()
+                                } else {
+                                    sender_jid_normalized.split('@').next().unwrap_or("Unknown").to_string()
+                                })
+                            } else {
+                                None
+                            };
+
+                            let chat_msg = ChatMessage {
+                                id: info.id.clone(),
+                                text: text.clone(),
+                                is_me: is_me,
+                                time: time_str.clone(),
+                                timestamp,
+                                is_read: is_me,
+                                media_type: media_type,
+                                media_url: media_url,
+                                media_path: None,
+                                media_info: media_info,
+                                sender_name: sender_name.clone(),
+                                sender_jid: if is_group { Some(sender_jid_normalized.clone()) } else { None },
+                            };
+
+                            {
+                                let mut chats = state_chats_inner.lock().unwrap();
+
+                                // Gunakan chat_jid untuk grup, sender_jid untuk personal
+                                let entry = chats.entry(chat_jid.clone()).or_insert(ChatData {
+                                    id: chat_jid.clone(),
+                                    name: if is_group {
+                                        // Gunakan nama grup dari server jika ada
+                                        final_group_name.clone().unwrap_or_else(|| {
+                                            format!("Grup: {}", chat_jid.split('@').next().unwrap_or("Unknown"))
+                                        })
+                                    } else {
+                                        if !info.push_name.is_empty() { info.push_name.clone() } else { chat_jid.clone() }
+                                    },
+                                    last_message: "".to_string(),
+                                    time: "".to_string(),
+                                    unread_count: 0,
+                                    messages: Vec::new(),
+                                    timestamp: 0,
+                                    is_group: is_group,
+                                });
+
+                                // Update nama grup jika ditemukan nama baru
+                                if is_group {
+                                    if let Some(ref name) = final_group_name {
+                                        if entry.name.starts_with("Grup:") || entry.name != *name {
+                                            entry.name = name.clone();
+                                        }
+                                    }
+                                }
+
+                                // Update last message dengan nama pengirim untuk grup
+                                entry.last_message = if is_group && sender_name.is_some() {
+                                    format!("{}: {}", sender_name.as_ref().unwrap(), text)
+                                } else {
+                                    text
+                                };
+                                entry.time = time_str;
+                                entry.timestamp = timestamp;
+                                if !is_me {
+                                    entry.unread_count += 1;
+                                }
+                                entry.messages.push(chat_msg);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+        match bot_builder.build().await {
+            Ok(mut bot) => {
+                println!("Bot built successfully, running...");
+                if let Err(e) = bot.run().await {
+                    println!("Bot run error: {}", e);
+                    let _ = app_handle_clone.emit("session_status", format!("error: {}", e));
+                }
+            },
+            Err(e) => {
+                println!("Failed to build bot: {}", e);
+                let _ = app_handle_clone.emit("session_status", format!("error: {}", e));
+            }
+        }
+    });
+    
+    Ok("Session initialization started".to_string())
+}
+
+#[tauri::command]
+async fn check_session_status(state: State<'_, WhatsappState>) -> Result<String, String> {
+    let client = state.client.lock().unwrap();
+    if client.is_some() {
+        Ok("connected".to_string())
+    } else {
+        Ok("disconnected".to_string())
+    }
+}
+
+#[tauri::command]
+async fn get_chats(state: State<'_, WhatsappState>) -> Result<Vec<ChatData>, String> {
+    let chats_map = state.chats.lock().unwrap();
+    let mut chats: Vec<ChatData> = chats_map.values().cloned().collect();
+    chats.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    
+    if chats.is_empty() {
+         return Ok(vec![
+            ChatData {
+                id: "mock@s.whatsapp.net".to_string(),
+                name: "Welcome Bot".to_string(),
+                last_message: "Scan QR to sync real chats!".to_string(),
+                time: "Now".to_string(),
+                unread_count: 1,
+                messages: vec![],
+                timestamp: 0,
+                is_group: false,
+            }
+        ]);
+    }
+
+    Ok(chats)
+}
+
+#[tauri::command]
+async fn get_messages(state: State<'_, WhatsappState>, jid: String) -> Result<Vec<ChatMessage>, String> {
+    let chats_map = state.chats.lock().unwrap();
+    if let Some(chat) = chats_map.get(&jid) {
+        Ok(chat.messages.clone())
+    } else {
+        Ok(vec![])
+    }
+}
+
+#[tauri::command]
+async fn send_message(state: State<'_, WhatsappState>, jid: String, text: String) -> Result<String, String> {
+    println!("Sending message to {}: {}", jid, text);
+    
+    let client_opt = {
+        state.client.lock().unwrap().clone()
+    };
+
+    if let Some(client) = client_opt {
+        let jid_parsed = jid.parse::<Jid>().map_err(|e| format!("Invalid JID: {}", e))?;
+        
+        let message = wa::Message {
+            conversation: Some(text.clone()),
+            ..Default::default()
+        };
+
+        match client.send_message(jid_parsed, message).await {
+            Ok(_) => {
+                let timestamp = chrono::Utc::now().timestamp() as u64;
+                let time_str = chrono::Local::now().format("%H:%M").to_string();
+
+                let mut chats_map = state.chats.lock().unwrap();
+                let entry = chats_map.entry(jid.clone()).or_insert(ChatData {
+                    id: jid.clone(),
+                    name: jid.clone(),
+                    last_message: "".to_string(),
+                    time: "".to_string(),
+                    unread_count: 0,
+                    messages: Vec::new(),
+                    timestamp: 0,
+                    is_group: false,
+                });
+
+                entry.last_message = text.clone();
+                entry.time = time_str.clone();
+                entry.timestamp = timestamp;
+                entry.messages.push(ChatMessage {
+                    id: format!("sent-{}", timestamp),
+                    text: text,
+                    is_me: true,
+                    time: time_str,
+                    timestamp,
+                    is_read: true,
+                    media_type: None,
+                    media_url: None,
+                    media_path: None,
+                    media_info: None,
+                    sender_name: None,
+                    sender_jid: None,
+                });
+
+                Ok("sent".to_string())
+            },
+            Err(e) => Err(format!("Failed to send: {}", e))
+        }
+    } else {
+        Err("Client not connected".to_string())
+    }
+}
+
+#[tauri::command]
+async fn download_media(
+    state: State<'_, WhatsappState>,
+    message_id: String,
+    media_info: MediaInfo
+) -> Result<String, String> {
+    println!("Downloading media for message: {}", message_id);
+
+    let client_opt = {
+        state.client.lock().unwrap().clone()
+    };
+
+    if let Some(client) = client_opt {
+        // Buat folder untuk menyimpan media
+        let media_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("omni-channel")
+            .join("media");
+
+        if let Err(e) = fs::create_dir_all(&media_dir) {
+            return Err(format!("Failed to create media directory: {}", e));
+        }
+
+        // Tentukan ekstensi file berdasarkan mimetype
+        let extension = match media_info.mimetype.as_deref() {
+            Some("image/jpeg") => "jpg",
+            Some("image/png") => "png",
+            Some("image/webp") => "webp",
+            Some("video/mp4") => "mp4",
+            Some("audio/ogg") => "ogg",
+            Some("audio/mpeg") => "mp3",
+            _ => "bin",
+        };
+
+        let filename = format!("{}.{}", message_id, extension);
+        let file_path = media_dir.join(&filename);
+
+        // Jika file sudah ada, langsung return path-nya
+        if file_path.exists() {
+            let base64_data = match fs::read(&file_path) {
+                Ok(bytes) => {
+                    let mime = media_info.mimetype.as_deref().unwrap_or("image/jpeg");
+                    format!("data:{};base64,{}", mime, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes))
+                },
+                Err(e) => return Err(format!("Failed to read cached file: {}", e))
+            };
+            return Ok(base64_data);
+        }
+
+        // Download media dari WhatsApp
+        if let (Some(url), Some(media_key), Some(file_enc_sha256)) =
+            (media_info.url.as_ref(), media_info.media_key.as_ref(), media_info.file_enc_sha256.as_ref())
+        {
+            println!("Downloading from URL: {}", url);
+
+            // Download encrypted media
+            match reqwest::get(url).await {
+                Ok(response) => {
+                    match response.bytes().await {
+                        Ok(encrypted_bytes) => {
+                            println!("Downloaded {} bytes, decrypting...", encrypted_bytes.len());
+
+                            // Decrypt media menggunakan media_key
+                            match decrypt_media(&encrypted_bytes, media_key, "image") {
+                                Ok(decrypted_bytes) => {
+                                    // Simpan ke file
+                                    match fs::File::create(&file_path) {
+                                        Ok(mut file) => {
+                                            if let Err(e) = file.write_all(&decrypted_bytes) {
+                                                return Err(format!("Failed to write file: {}", e));
+                                            }
+                                            println!("Saved to: {:?}", file_path);
+
+                                            // Return as base64 data URL
+                                            let mime = media_info.mimetype.as_deref().unwrap_or("image/jpeg");
+                                            let base64_data = format!(
+                                                "data:{};base64,{}",
+                                                mime,
+                                                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &decrypted_bytes)
+                                            );
+                                            Ok(base64_data)
+                                        },
+                                        Err(e) => Err(format!("Failed to create file: {}", e))
+                                    }
+                                },
+                                Err(e) => Err(format!("Failed to decrypt: {}", e))
+                            }
+                        },
+                        Err(e) => Err(format!("Failed to read response: {}", e))
+                    }
+                },
+                Err(e) => Err(format!("Failed to download: {}", e))
+            }
+        } else {
+            Err("Missing media info (url, media_key, or file_enc_sha256)".to_string())
+        }
+    } else {
+        Err("Client not connected".to_string())
+    }
+}
+
+// Fungsi untuk decrypt media WhatsApp
+fn decrypt_media(encrypted: &[u8], media_key: &[u8], media_type: &str) -> Result<Vec<u8>, String> {
+    use aes::Aes256;
+    use cbc::{Decryptor, cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7}};
+
+    // WhatsApp media key derivation
+    let media_key_expanded = expand_media_key(media_key, media_type)?;
+
+    let iv = &media_key_expanded[0..16];
+    let cipher_key = &media_key_expanded[16..48];
+    let _mac_key = &media_key_expanded[48..80];
+
+    // Encrypted data format: [encrypted_data (N-10 bytes)][mac (10 bytes)]
+    if encrypted.len() < 10 {
+        return Err("Encrypted data too short".to_string());
+    }
+
+    let encrypted_data = &encrypted[..encrypted.len() - 10];
+    let _mac = &encrypted[encrypted.len() - 10..];
+
+    // Decrypt using AES-256-CBC
+    type Aes256CbcDec = Decryptor<Aes256>;
+
+    let mut buf = encrypted_data.to_vec();
+    let decryptor = Aes256CbcDec::new_from_slices(cipher_key, iv)
+        .map_err(|e| format!("Failed to create decryptor: {}", e))?;
+
+    let decrypted = decryptor.decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|e| format!("Decryption failed: {}", e))?;
+
+    Ok(decrypted.to_vec())
+}
+
+// Expand media key using HKDF
+fn expand_media_key(media_key: &[u8], media_type: &str) -> Result<Vec<u8>, String> {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+
+    let info: &[u8] = match media_type {
+        "image" => b"WhatsApp Image Keys",
+        "video" => b"WhatsApp Video Keys",
+        "audio" => b"WhatsApp Audio Keys",
+        "document" => b"WhatsApp Document Keys",
+        "sticker" => b"WhatsApp Image Keys",
+        _ => b"WhatsApp Image Keys",
+    };
+
+    let hk = Hkdf::<Sha256>::new(None, media_key);
+    let mut okm = vec![0u8; 112];
+    hk.expand(info, &mut okm)
+        .map_err(|e| format!("HKDF expand failed: {}", e))?;
+
+    Ok(okm)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    .invoke_handler(tauri::generate_handler![send_login_code, verify_login_code])
+    .manage(WhatsappState {
+        client: Arc::new(Mutex::new(None)),
+        chats: Arc::new(Mutex::new(HashMap::new())),
+        group_names: Arc::new(Mutex::new(HashMap::new())),
+    })
+    .invoke_handler(tauri::generate_handler![
+        send_login_code,
+        verify_login_code,
+        init_session,
+        check_session_status,
+        get_chats,
+        get_messages,
+        send_message,
+        download_media
+    ])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
