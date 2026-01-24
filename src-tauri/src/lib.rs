@@ -73,6 +73,7 @@ struct WhatsappState {
     client: Arc<Mutex<Option<Arc<WhatsappClient>>>>,
     chats: Arc<Mutex<HashMap<String, ChatData>>>,
     group_names: Arc<Mutex<HashMap<String, String>>>, // Cache nama grup
+    contact_names: Arc<Mutex<HashMap<String, String>>>, // Cache nama kontak (dari phonebook)
 }
 
 #[tauri::command]
@@ -130,6 +131,7 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
     let state_client = state.client.clone();
     let state_chats = state.chats.clone();
     let state_group_names = state.group_names.clone();
+    let state_contact_names = state.contact_names.clone();
     let app_handle_clone = app_handle.clone();
 
     tokio::spawn(async move {
@@ -170,6 +172,7 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                 let state_client_inner = state_client.clone();
                 let state_chats_inner = state_chats.clone();
                 let state_group_names_inner = state_group_names.clone();
+                let state_contact_names_inner = state_contact_names.clone();
 
                 async move {
                     match event {
@@ -240,6 +243,31 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                             }
                                         }
                                     }
+                                } else if jid.contains("@s.whatsapp.net") {
+                                    // Cache contact names from personal chats
+                                    if let Some(ref name) = conv.name {
+                                        if !name.is_empty() {
+                                            let mut contact_names = state_contact_names_inner.lock().unwrap();
+                                            contact_names.insert(jid.clone(), name.clone());
+                                            println!(">>> HistorySync - Cached contact name: {} -> {}", jid, name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Event::ContactUpdate(contact_update) => {
+                            // Cache contact names from contact updates
+                            let jid = contact_update.jid.to_string();
+                            if let Some(ref first_name) = contact_update.action.first_name {
+                                let full_name = if let Some(ref last_name) = contact_update.action.full_name {
+                                    last_name.clone()
+                                } else {
+                                    first_name.clone()
+                                };
+                                if !full_name.is_empty() {
+                                    let mut contact_names = state_contact_names_inner.lock().unwrap();
+                                    contact_names.insert(jid.clone(), full_name.clone());
+                                    println!(">>> ContactUpdate - Cached contact name: {} -> {}", jid, full_name);
                                 }
                             }
                         }
@@ -455,10 +483,22 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                             let time_str = chrono::Local::now().format("%H:%M").to_string();
 
                             // Untuk grup, simpan nama pengirim
+                            // Prioritas: nama kontak > nama akun (push_name) > nomor telepon
                             let sender_name = if is_group && !is_me {
-                                Some(if !info.push_name.is_empty() {
+                                // Cek apakah ada nama kontak yang tersimpan
+                                let contact_name = {
+                                    let contact_names = state_contact_names_inner.lock().unwrap();
+                                    contact_names.get(&sender_jid_normalized).cloned()
+                                };
+
+                                Some(if let Some(name) = contact_name {
+                                    // Prioritas 1: Nama kontak dari phonebook
+                                    name
+                                } else if !info.push_name.is_empty() {
+                                    // Prioritas 2: Nama akun WhatsApp (push_name)
                                     info.push_name.clone()
                                 } else {
+                                    // Prioritas 3: Nomor telepon
                                     sender_jid_normalized.split('@').next().unwrap_or("Unknown").to_string()
                                 })
                             } else {
@@ -484,6 +524,14 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                             {
                                 let mut chats = state_chats_inner.lock().unwrap();
 
+                                // Cek nama kontak untuk chat personal
+                                let contact_display_name = if !is_group {
+                                    let contact_names = state_contact_names_inner.lock().unwrap();
+                                    contact_names.get(&chat_jid).cloned()
+                                } else {
+                                    None
+                                };
+
                                 // Gunakan chat_jid untuk grup, sender_jid untuk personal
                                 let entry = chats.entry(chat_jid.clone()).or_insert(ChatData {
                                     id: chat_jid.clone(),
@@ -493,7 +541,14 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                             format!("Grup: {}", chat_jid.split('@').next().unwrap_or("Unknown"))
                                         })
                                     } else {
-                                        if !info.push_name.is_empty() { info.push_name.clone() } else { chat_jid.clone() }
+                                        // Prioritas: nama kontak > push_name > nomor
+                                        contact_display_name.clone().unwrap_or_else(|| {
+                                            if !info.push_name.is_empty() {
+                                                info.push_name.clone()
+                                            } else {
+                                                chat_jid.split('@').next().unwrap_or(&chat_jid).to_string()
+                                            }
+                                        })
                                     },
                                     last_message: "".to_string(),
                                     time: "".to_string(),
@@ -507,6 +562,13 @@ async fn init_session(state: State<'_, WhatsappState>, app_handle: tauri::AppHan
                                 if is_group {
                                     if let Some(ref name) = final_group_name {
                                         if entry.name.starts_with("Grup:") || entry.name != *name {
+                                            entry.name = name.clone();
+                                        }
+                                    }
+                                } else {
+                                    // Update nama kontak jika ada nama baru
+                                    if let Some(ref name) = contact_display_name {
+                                        if entry.name != *name {
                                             entry.name = name.clone();
                                         }
                                     }
@@ -666,7 +728,7 @@ async fn download_media(
         state.client.lock().unwrap().clone()
     };
 
-    if let Some(client) = client_opt {
+    if let Some(_client) = client_opt {
         // Buat folder untuk menyimpan media
         let media_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -704,7 +766,7 @@ async fn download_media(
         }
 
         // Download media dari WhatsApp
-        if let (Some(url), Some(media_key), Some(file_enc_sha256)) =
+        if let (Some(url), Some(media_key), Some(_file_enc_sha256)) =
             (media_info.url.as_ref(), media_info.media_key.as_ref(), media_info.file_enc_sha256.as_ref())
         {
             println!("Downloading from URL: {}", url);
@@ -819,6 +881,7 @@ pub fn run() {
         client: Arc::new(Mutex::new(None)),
         chats: Arc::new(Mutex::new(HashMap::new())),
         group_names: Arc::new(Mutex::new(HashMap::new())),
+        contact_names: Arc::new(Mutex::new(HashMap::new())),
     })
     .invoke_handler(tauri::generate_handler![
         send_login_code,
