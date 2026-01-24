@@ -7,6 +7,7 @@ use dotenv::dotenv;
 use tauri::{State, Emitter};
 use std::fs;
 use std::io::Write;
+use rand::Rng;
 
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::store::SqliteStore;
@@ -16,6 +17,8 @@ use wacore::types::events::Event;
 use whatsapp_rust::Client as WhatsappClient;
 use wacore_binary::jid::Jid;
 use waproto::whatsapp as wa;
+use waproto::whatsapp::message::{ImageMessage, VideoMessage, AudioMessage, DocumentMessage};
+use wacore::download::MediaType;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct MediaInfo {
@@ -717,6 +720,219 @@ async fn send_message(state: State<'_, WhatsappState>, jid: String, text: String
 }
 
 #[tauri::command]
+async fn send_media(state: State<'_, WhatsappState>, jid: String, file_path: String, caption: Option<String>) -> Result<String, String> {
+    println!("Sending media to {}: {}", jid, file_path);
+
+    // 1. Validate file
+    let path = std::path::Path::new(&file_path);
+    if !path.exists() {
+        return Err("File not found".to_string());
+    }
+
+    // 2. Read file bytes
+    let file_bytes = fs::read(&path).map_err(|e| format!("Failed to read file: {}", e))?;
+    let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+
+    // 3. Determine MIME type and media type
+    let extension = path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let (mimetype, media_type) = match extension.as_str() {
+        // Images
+        "jpg" | "jpeg" => ("image/jpeg", MediaType::Image),
+        "png" => ("image/png", MediaType::Image),
+        "gif" => ("image/gif", MediaType::Image),
+        "webp" => ("image/webp", MediaType::Image),
+        // Videos
+        "mp4" => ("video/mp4", MediaType::Video),
+        "mkv" => ("video/x-matroska", MediaType::Video),
+        "avi" => ("video/x-msvideo", MediaType::Video),
+        "mov" => ("video/quicktime", MediaType::Video),
+        // Audio
+        "mp3" => ("audio/mpeg", MediaType::Audio),
+        "ogg" => ("audio/ogg", MediaType::Audio),
+        "wav" => ("audio/wav", MediaType::Audio),
+        "m4a" => ("audio/mp4", MediaType::Audio),
+        // Documents (default)
+        "pdf" => ("application/pdf", MediaType::Document),
+        "doc" => ("application/msword", MediaType::Document),
+        "docx" => ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", MediaType::Document),
+        "xls" => ("application/vnd.ms-excel", MediaType::Document),
+        "xlsx" => ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", MediaType::Document),
+        "ppt" => ("application/vnd.ms-powerpoint", MediaType::Document),
+        "pptx" => ("application/vnd.openxmlformats-officedocument.presentationml.presentation", MediaType::Document),
+        "zip" => ("application/zip", MediaType::Document),
+        "rar" => ("application/x-rar-compressed", MediaType::Document),
+        "txt" => ("text/plain", MediaType::Document),
+        _ => ("application/octet-stream", MediaType::Document),
+    };
+
+    // 4. Get client
+    let client_opt = {
+        state.client.lock().unwrap().clone()
+    };
+
+    if let Some(client) = client_opt {
+        // 5. Upload media to WhatsApp servers
+        println!("Uploading {} bytes to WhatsApp servers...", file_bytes.len());
+
+        let upload_result = client.upload(file_bytes, media_type.clone())
+            .await
+            .map_err(|e| format!("Failed to upload media: {}", e))?;
+
+        println!("Upload success! URL: {:?}", upload_result.url);
+
+        // 6. Build message based on media type
+        let jid_parsed = jid.parse::<Jid>().map_err(|e| format!("Invalid JID: {}", e))?;
+        let mimetype_str: String = mimetype.to_string();
+
+        let message: wa::Message = match media_type {
+            MediaType::Image => {
+                wa::Message {
+                    image_message: Some(Box::new(ImageMessage {
+                        url: Some(upload_result.url.clone()),
+                        direct_path: Some(upload_result.direct_path.clone()),
+                        media_key: Some(upload_result.media_key.clone()),
+                        file_sha256: Some(upload_result.file_sha256.clone()),
+                        file_enc_sha256: Some(upload_result.file_enc_sha256.clone()),
+                        file_length: Some(upload_result.file_length as u64),
+                        mimetype: Some(mimetype_str.clone()),
+                        caption: caption.clone(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }
+            },
+            MediaType::Video => {
+                wa::Message {
+                    video_message: Some(Box::new(VideoMessage {
+                        url: Some(upload_result.url.clone()),
+                        direct_path: Some(upload_result.direct_path.clone()),
+                        media_key: Some(upload_result.media_key.clone()),
+                        file_sha256: Some(upload_result.file_sha256.clone()),
+                        file_enc_sha256: Some(upload_result.file_enc_sha256.clone()),
+                        file_length: Some(upload_result.file_length as u64),
+                        mimetype: Some(mimetype_str.clone()),
+                        caption: caption.clone(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }
+            },
+            MediaType::Audio => {
+                wa::Message {
+                    audio_message: Some(Box::new(AudioMessage {
+                        url: Some(upload_result.url.clone()),
+                        direct_path: Some(upload_result.direct_path.clone()),
+                        media_key: Some(upload_result.media_key.clone()),
+                        file_sha256: Some(upload_result.file_sha256.clone()),
+                        file_enc_sha256: Some(upload_result.file_enc_sha256.clone()),
+                        file_length: Some(upload_result.file_length as u64),
+                        mimetype: Some(mimetype_str.clone()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }
+            },
+            MediaType::Document | _ => {
+                wa::Message {
+                    document_message: Some(Box::new(DocumentMessage {
+                        url: Some(upload_result.url.clone()),
+                        direct_path: Some(upload_result.direct_path.clone()),
+                        media_key: Some(upload_result.media_key.clone()),
+                        file_sha256: Some(upload_result.file_sha256.clone()),
+                        file_enc_sha256: Some(upload_result.file_enc_sha256.clone()),
+                        file_length: Some(upload_result.file_length as u64),
+                        mimetype: Some(mimetype_str.clone()),
+                        file_name: Some(filename.clone()),
+                        caption: caption.clone(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }
+            },
+        };
+
+        // 7. Send the message
+        match client.send_message(jid_parsed, message).await {
+            Ok(_) => {
+                let timestamp = chrono::Utc::now().timestamp() as u64;
+                let time_str = chrono::Local::now().format("%H:%M").to_string();
+
+                // Update local chat state
+                let mut chats_map = state.chats.lock().unwrap();
+                let entry = chats_map.entry(jid.clone()).or_insert(ChatData {
+                    id: jid.clone(),
+                    name: jid.clone(),
+                    last_message: "".to_string(),
+                    time: "".to_string(),
+                    unread_count: 0,
+                    messages: Vec::new(),
+                    timestamp: 0,
+                    is_group: jid.contains("@g.us"),
+                });
+
+                let display_text = match media_type {
+                    MediaType::Image => format!("📷 {}", caption.as_deref().unwrap_or("Foto")),
+                    MediaType::Video => format!("🎥 {}", caption.as_deref().unwrap_or("Video")),
+                    MediaType::Audio => "🎵 Audio".to_string(),
+                    _ => format!("📄 {}", filename),
+                };
+
+                // Generate thumbnail/preview untuk media yang dikirim
+                let media_url_preview = match media_type {
+                    MediaType::Image | MediaType::Video => {
+                        // Baca file lagi untuk generate base64 preview
+                        if let Ok(bytes) = fs::read(&path) {
+                            Some(format!(
+                                "data:{};base64,{}",
+                                mimetype_str,
+                                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+                            ))
+                        } else {
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+
+                entry.last_message = display_text.clone();
+                entry.time = time_str.clone();
+                entry.timestamp = timestamp;
+                entry.messages.push(ChatMessage {
+                    id: format!("sent-{}", timestamp),
+                    text: display_text,
+                    is_me: true,
+                    time: time_str,
+                    timestamp,
+                    is_read: true,
+                    media_type: Some(match media_type {
+                        MediaType::Image => "image",
+                        MediaType::Video => "video",
+                        MediaType::Audio => "audio",
+                        _ => "document",
+                    }.to_string()),
+                    media_url: media_url_preview,
+                    media_path: Some(file_path),
+                    media_info: None,
+                    link_preview: None,
+                    sender_name: None,
+                    sender_jid: None,
+                });
+
+                println!("Media sent successfully!");
+                Ok("sent".to_string())
+            },
+            Err(e) => Err(format!("Failed to send media: {}", e))
+        }
+    } else {
+        Err("Client not connected".to_string())
+    }
+}
+
+#[tauri::command]
 async fn download_media(
     state: State<'_, WhatsappState>,
     message_id: String,
@@ -891,6 +1107,7 @@ pub fn run() {
         get_chats,
         get_messages,
         send_message,
+        send_media,
         download_media
     ])
     .setup(|app| {

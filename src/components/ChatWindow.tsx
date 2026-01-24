@@ -3,9 +3,9 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Send, Phone, Video, MoreVertical, X, Download, Loader2, MapPin } from "lucide-react";
+import { Send, Phone, Video, MoreVertical, X, Download, Loader2, MapPin, Paperclip } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { save } from "@tauri-apps/plugin-dialog";
+import { save, open } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 
 interface LinkPreview {
@@ -78,6 +78,49 @@ export function ChatWindow({ chatId, chatName }: ChatWindowProps) {
       return () => clearInterval(interval);
   }, [chatId]);
 
+  const handleAttach = async () => {
+    console.log("Attach button clicked");
+    try {
+        const file = await open({
+            multiple: false,
+            directory: false,
+            filters: [
+                { name: "Images", extensions: ["jpg", "jpeg", "png", "gif", "webp"] },
+                { name: "Videos", extensions: ["mp4", "mkv", "avi", "mov"] },
+                { name: "Audio", extensions: ["mp3", "ogg", "wav", "m4a"] },
+                { name: "Documents", extensions: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "zip", "rar"] },
+                { name: "All Files", extensions: ["*"] }
+            ]
+        });
+
+        console.log("File selected:", file);
+
+        if (file && typeof file === "string") {
+             // Send media dengan upload ke WhatsApp server
+             console.log("Sending media to:", chatId);
+             await invoke("send_media", { jid: chatId, filePath: file, caption: null });
+             
+             // Refresh messages
+             const rawMsgs = await invoke<any[]>("get_messages", { jid: chatId });
+             const backendMsgs: Message[] = rawMsgs.map((msg: any) => ({
+                 id: msg.id || `msg-${Date.now()}-${Math.random()}`,
+                 text: msg.text || "[Pesan kosong]",
+                 isMe: msg.isMe || false,
+                 time: msg.time || "",
+                 mediaType: msg.mediaType || null,
+                 mediaUrl: msg.mediaUrl || null,
+                 mediaInfo: msg.mediaInfo || null,
+                 linkPreview: msg.linkPreview || null,
+                 senderName: msg.senderName || null,
+                 senderJid: msg.senderJid || null,
+             }));
+             setMessages(backendMsgs);
+        }
+    } catch (e) {
+        console.error("Failed to attach:", e);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputText.trim()) return;
@@ -95,6 +138,10 @@ export function ChatWindow({ chatId, chatName }: ChatWindowProps) {
             time: msg.time || "",
             mediaType: msg.mediaType || null,
             mediaUrl: msg.mediaUrl || null,
+            mediaInfo: msg.mediaInfo || null,
+            linkPreview: msg.linkPreview || null,
+            senderName: msg.senderName || null,
+            senderJid: msg.senderJid || null,
         }));
         setMessages(backendMsgs);
     } catch (err) {
@@ -387,6 +434,9 @@ export function ChatWindow({ chatId, chatName }: ChatWindowProps) {
       {/* Input */}
       <div className="p-4 bg-background border-t">
         <form onSubmit={handleSend} className="flex gap-2">
+          <Button type="button" size="icon" variant="ghost" onClick={handleAttach}>
+            <Paperclip className="h-5 w-5" />
+          </Button>
           <Input
             placeholder="Type a message..."
             value={inputText}
