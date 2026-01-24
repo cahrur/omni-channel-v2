@@ -1,73 +1,108 @@
-# React + TypeScript + Vite
+# Omni Channel - WhatsApp Desktop Client
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Aplikasi desktop WhatsApp client yang dibangun dengan Tauri 2 + React + TypeScript. Menggunakan library [whatsapp-rust](https://github.com/jlucaso1/whatsapp-rust) untuk koneksi native ke WhatsApp.
 
-Currently, two official plugins are available:
+## Tech Stack
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+### Frontend
+- **React 18** - UI Library
+- **TypeScript** - Type-safe JavaScript
+- **Vite** - Build tool & dev server
+- **Tailwind CSS** - Utility-first CSS framework
+- **shadcn/ui** - UI component library
+- **Radix UI** - Headless UI primitives
 
-## React Compiler
+### Backend (Tauri)
+- **Tauri 2** - Desktop app framework
+- **Rust** - Backend language
+- **whatsapp-rust** - Native WhatsApp Web API client
+- **SQLite** - Local database untuk session storage
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Fitur
 
-## Expanding the ESLint configuration
+- Login via QR Code (seperti WhatsApp Web)
+- Kirim & terima pesan teks
+- Kirim & terima media (gambar, video, audio, dokumen)
+- Preview gambar dengan full resolution download
+- Link preview dengan thumbnail
+- Support grup & personal chat
+- Tampilan nama kontak dari phonebook
+- Real-time message sync
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+## Tipe Media yang Didukung
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+| Tipe | Ekstensi |
+|------|----------|
+| Image | jpg, jpeg, png, gif, webp |
+| Video | mp4, mkv, avi, mov |
+| Audio | mp3, ogg, wav, m4a |
+| Document | pdf, doc, docx, xls, xlsx, ppt, pptx, txt, zip, rar |
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+## Prerequisites
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+- [Node.js](https://nodejs.org/) v18+
+- [Rust](https://rustup.rs/) (latest stable)
+- [Tauri CLI](https://tauri.app/start/prerequisites/)
+
+## Instalasi
+
+1. Clone repository
+```bash
+git clone <repo-url>
+cd omni-channel
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+2. Install dependencies
+```bash
+npm install
 ```
+
+3. Build & jalankan development
+```bash
+npm run tauri dev
+```
+
+4. Build untuk production
+```bash
+npm run tauri build
+```
+
+## Cara Pakai
+
+1. **Jalankan aplikasi** - `npm run tauri dev`
+2. **Scan QR Code** - Buka WhatsApp di HP, pilih "Linked Devices" > "Link a Device", scan QR yang muncul di aplikasi
+3. **Tunggu sync** - Aplikasi akan sync chat history dari WhatsApp
+4. **Mulai chat** - Pilih kontak dari daftar chat, ketik pesan dan kirim
+5. **Kirim media** - Klik icon Paperclip, pilih file, file akan di-upload ke server WhatsApp dan dikirim
+
+## Struktur Project
+
+```
+omni-channel/
+├── src/                    # Frontend React
+│   ├── components/         # React components
+│   │   ├── ChatWindow.tsx  # Komponen chat utama
+│   │   └── ui/             # shadcn/ui components
+│   ├── App.tsx             # Main app component
+│   └── main.tsx            # Entry point
+├── src-tauri/              # Backend Rust/Tauri
+│   ├── src/
+│   │   └── lib.rs          # Main Rust logic (WhatsApp client)
+│   ├── capabilities/       # Tauri permissions
+│   └── Cargo.toml          # Rust dependencies
+├── package.json            # Node dependencies
+└── vite.config.ts          # Vite configuration
+```
+
+## Environment Variables (Opsional)
+
+Buat file `.env` di root project jika ingin menggunakan WapiSender untuk OTP:
+
+```env
+WAPISENDER_API_KEY=your_api_key
+WAPISENDER_DEVICE_KEY=your_device_key
+```
+
+## License
+
+MIT
