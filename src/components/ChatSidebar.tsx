@@ -141,7 +141,7 @@ export function ChatSidebar({ selectedId, onSelect }: ChatSidebarProps) {
   );
 
   return (
-    <div className="w-80 border-r bg-background flex flex-col h-full">
+    <div className="w-80 border-r bg-background flex flex-col h-full flex-shrink-0">
       <div className="p-4 border-b flex items-center justify-between sticky top-0 bg-background z-10">
         <h2 className="font-semibold text-lg">Chats</h2>
         <div className="flex items-center gap-1">

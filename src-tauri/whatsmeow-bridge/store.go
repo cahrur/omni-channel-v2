@@ -103,7 +103,11 @@ func (cs *ChatStore) GetAllChats() []ChatData {
 		if strings.Contains(chat.ID, "status@broadcast") || strings.Contains(chat.ID, "status@") {
 			continue
 		}
-		result = append(result, *chat)
+
+		// Create summary (shallow copy) and clear messages to reduce payload size
+		summary := *chat
+		summary.Messages = nil
+		result = append(result, summary)
 	}
 	// Sort by timestamp descending
 	sort.Slice(result, func(i, j int) bool {
