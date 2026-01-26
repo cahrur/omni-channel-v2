@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	_ "modernc.org/sqlite"
@@ -338,7 +339,7 @@ func handleIncomingMessage(msg *events.Message) {
 	}
 
 	chatStore.AddMessage(jid, chatMsg, msg.Info)
-	broadcast("chats_update", chatStore.GetAllChats())
+	scheduleChatsUpdate() // Debounce chat list updates
 	broadcast("new_message", map[string]interface{}{"jid": jid, "message": chatMsg})
 }
 
@@ -371,8 +372,69 @@ func handleHistorySync(evt *events.HistorySync) {
 	log.Printf("History sync: %d conversations", len(evt.Data.Conversations))
 
 	for _, conv := range evt.Data.Conversations {
-		jid := conv.GetID()
+		jidStr := conv.GetID()
+		jid, _ := types.ParseJID(jidStr)
+
+		// If it's a LID, try to resolve via Contacts
+		if jid.Server == "lid" {
+			// Try to find contact info which might link to Phone JID
+			if info, err := client.Store.Contacts.GetContact(context.Background(), jid); err == nil && info.Found {
+				// If contact found, prefer using its name instead of empty name
+				if conv.GetName() == "" {
+					if info.FullName != "" {
+						conv.Name = &info.FullName
+					} else if info.PushName != "" {
+						conv.Name = &info.PushName
+					}
+				}
+			}
+		}
+
 		name := conv.GetName()
+
+		// LID Resolution Strategy: Try to find ANY name (PushName) from messages
+		// LID Resolution: Sniff PushName/PhoneJID
+		if (jid.Server == "lid" || jid.Server == "lid.whatsapp.net") && name == "" {
+			for _, historyMsg := range conv.GetMessages() {
+				webMsg := historyMsg.GetMessage()
+				if webMsg != nil {
+					// 1. Try to get PushName
+					if pn := webMsg.GetPushName(); pn != "" && name == "" {
+						name = pn
+					}
+					// 2. Try to get Phone Number from Participant
+					// (Code to check participant if available)
+					if webMsg.GetKey() != nil {
+						if p := webMsg.GetKey().GetParticipant(); p != "" {
+							if pj, err := types.ParseJID(p); err == nil && pj.Server == "s.whatsapp.net" {
+								name = pj.User
+								break
+							}
+						}
+					}
+				}
+			}
+			// 3. Last check: Try Store again (maybe library populated PushName in the meantime)
+			if name == "" {
+				if info, err := client.Store.Contacts.GetContact(context.Background(), jid); err == nil && info.Found {
+					if info.PushName != "" {
+						name = info.PushName
+					} else if info.FullName != "" {
+						name = info.FullName
+					}
+				}
+			}
+
+			// Fallback if sniffing and store failed
+			if name == "" {
+				// Use last 4 digits of LID to make it unique at least
+				suffix := jid.User
+				if len(suffix) > 4 {
+					suffix = suffix[len(suffix)-4:]
+				}
+				name = "WA User (" + suffix + ")"
+			}
+		}
 
 		for _, historyMsg := range conv.GetMessages() {
 			webMsg := historyMsg.GetMessage()
@@ -396,7 +458,7 @@ func handleHistorySync(evt *events.HistorySync) {
 				MediaURL:  mediaUrl,
 				MediaInfo: EncodeMediaInfo(webMsg.GetMessage()),
 			}
-			chatStore.AddHistoryMessage(jid, name, chatMsg)
+			chatStore.AddHistoryMessage(jid.String(), name, chatMsg)
 		}
 	}
 

@@ -11,6 +11,9 @@ import (
 
 // parseJID converts a JID string to types.JID
 func parseJID(jidStr string) (types.JID, error) {
+	if !strings.Contains(jidStr, "@") {
+		return types.NewJID(jidStr, types.DefaultUserServer), nil
+	}
 	jid, err := types.ParseJID(jidStr)
 	if err != nil {
 		return types.JID{}, err

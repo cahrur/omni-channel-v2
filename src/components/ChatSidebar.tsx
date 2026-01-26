@@ -85,7 +85,6 @@ export function ChatSidebar({ selectedId, onSelect }: ChatSidebarProps) {
 
     const setupListener = async () => {
       unlisten = await listen<any>('chats_update', (event) => {
-        console.log("Received chats update event", event.payload);
         updateChats(event.payload);
       });
     };

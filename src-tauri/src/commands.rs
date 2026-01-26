@@ -1,6 +1,6 @@
-use tauri::{State, Emitter, Manager};
-use crate::models::{ChatData, ChatMessage, Contact, MediaInfo, AppState};
-use std::sync::Arc;
+use tauri::{State, Emitter};
+use crate::models::{ChatData, ChatMessage, Contact, AppState};
+
 use std::process::{Command, Child};
 use serde_json::json;
 
@@ -34,18 +34,18 @@ pub fn spawn_go_backend() -> Option<Child> {
 }
 
 #[tauri::command]
-pub async fn send_login_code(phone: String) -> Result<String, String> {
+pub async fn send_login_code(_phone: String) -> Result<String, String> {
     // Simple mock for now
     Ok("Code sent via WhatsApp".to_string())
 }
 
 #[tauri::command]
-pub fn verify_login_code(phone: String, code: String) -> Result<bool, String> {
+pub fn verify_login_code(_phone: String, code: String) -> Result<bool, String> {
     Ok(code == "123456")
 }
 
 #[tauri::command]
-pub async fn init_session(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<String, String> {
+pub async fn init_session(_state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<String, String> {
     let client = reqwest::Client::new();
     
     // Start WebSocket listener for events

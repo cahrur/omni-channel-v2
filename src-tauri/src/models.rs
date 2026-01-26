@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 // MediaInfo is now a base64-encoded protobuf string from Go
 // Kept for backwards compatibility but not used for new messages
+#[allow(dead_code)]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub url: Option<String>,
@@ -57,6 +58,7 @@ pub struct ChatData {
     pub time: String,
     #[serde(rename = "unreadCount")]
     pub unread_count: u32,
+    #[serde(default)]
     pub messages: Vec<ChatMessage>,
     pub timestamp: u64,
     #[serde(rename = "isGroup")]
@@ -64,5 +66,6 @@ pub struct ChatData {
 }
 
 pub struct AppState {
+    #[allow(dead_code)]
     pub go_backend: Arc<Mutex<Option<Child>>>,
 }

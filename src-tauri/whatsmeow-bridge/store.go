@@ -165,7 +165,7 @@ func (cs *ChatStore) AddMessage(jid string, msg ChatMessage, info types.MessageI
 		msg.SenderName = cs.contactNames[senderJID]
 		if msg.SenderName == "" && info.PushName != "" {
 			msg.SenderName = info.PushName
-			cs.contactNames[senderJID] = info.PushName
+			// Don't save PushName to contactNames to preserve "Number only" rule for non-contacts
 		}
 	}
 
@@ -201,9 +201,8 @@ func (cs *ChatStore) AddHistoryMessage(jid, name string, msg ChatMessage) {
 			displayName = cs.resolveName(jid, isGroup)
 		} else if isGroup {
 			cs.groupNames[jid] = displayName
-		} else {
-			cs.contactNames[jid] = displayName
 		}
+		// Don't save displayName to contactNames here - rely on syncContactNames
 
 		chat = &ChatData{
 			ID:       jid,
