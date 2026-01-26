@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"sort"
@@ -8,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 // Data structures matching frontend expectations
@@ -24,6 +27,36 @@ type ChatMessage struct {
 	MediaPath  string `json:"mediaPath,omitempty"`
 	SenderName string `json:"senderName,omitempty"`
 	SenderJID  string `json:"senderJid,omitempty"`
+	MediaInfo  string `json:"mediaInfo,omitempty"` // Base64-encoded protobuf for download
+}
+
+// EncodeMediaInfo converts a protobuf Message to base64 string for JSON transport
+func EncodeMediaInfo(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
+	data, err := proto.Marshal(msg)
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(data)
+}
+
+// DecodeMediaInfo converts base64 string back to protobuf Message
+func DecodeMediaInfo(encoded string) (*waE2E.Message, error) {
+	if encoded == "" {
+		return nil, nil
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	msg := &waE2E.Message{}
+	err = proto.Unmarshal(data, msg)
+	if err != nil {
+		return nil, err
+	}
+	return msg, nil
 }
 
 type ChatData struct {

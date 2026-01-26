@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::process::Child;
 use std::sync::Mutex;
 
+// MediaInfo is now a base64-encoded protobuf string from Go
+// Kept for backwards compatibility but not used for new messages
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub url: Option<String>,
@@ -31,7 +33,7 @@ pub struct ChatMessage {
     #[serde(rename = "mediaPath")]
     pub media_path: Option<String>,
     #[serde(rename = "mediaInfo")]
-    pub media_info: Option<MediaInfo>,
+    pub media_info: Option<String>, // Now base64-encoded protobuf string from Go
     #[serde(rename = "linkPreview")]
     pub link_preview: Option<serde_json::Value>, 
     #[serde(rename = "senderName")]

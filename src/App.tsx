@@ -49,8 +49,8 @@ function App() {
         if (event.payload === 'connected') {
           setHasAccounts(true);
           setCurrentSessionId("native");
-        } else if (event.payload === 'disconnected') {
-          console.log("Session disconnected, resetting UI and re-initializing...");
+        } else if (event.payload === 'disconnected' || event.payload === 'logged_out') {
+          console.log("Session disconnected/logged out, resetting UI and re-initializing...");
           setHasAccounts(false);
           setCurrentSessionId(null);
           // Trigger re-init after disconnect (e.g., after logout cleanup completes)
@@ -79,9 +79,25 @@ function App() {
   const initWhatsAppSession = async () => {
     try {
       console.log("Auto-initializing WhatsApp session...");
-      await invoke("init_session");
+      const result = await invoke<string>("init_session");
+      console.log("Session init result:", result);
+
+      // Check actual status after init
+      const status = await invoke<string>("check_session_status");
+      console.log("Session status:", status);
+
+      if (status === "connected") {
+        setHasAccounts(true);
+        setCurrentSessionId("native");
+      } else {
+        // Not connected yet (waiting for QR scan), show QR page
+        setHasAccounts(false);
+        setCurrentSessionId(null);
+      }
     } catch (err) {
       console.error("Failed to init session:", err);
+      setHasAccounts(false);
+      setCurrentSessionId(null);
     }
   };
 

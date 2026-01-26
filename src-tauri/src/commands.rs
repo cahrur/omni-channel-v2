@@ -202,17 +202,21 @@ pub async fn send_media(jid: String, file_path: String, caption: Option<String>)
 }
 
 #[tauri::command]
-pub async fn download_media(message_id: String, media_info: MediaInfo) -> Result<String, String> {
+pub async fn download_media(message_id: String, media_info: serde_json::Value) -> Result<String, String> {
     let client = reqwest::Client::new();
     let resp = client.post(format!("{}/api/media/download", GO_BACKEND_URL))
         .json(&json!({"messageId": message_id, "mediaInfo": media_info}))
         .send().await
         .map_err(|e| format!("Request failed: {}", e))?;
 
-    let data: serde_json::Value = resp.json().await
+    if !resp.status().is_success() {
+        let error_text = resp.text().await.unwrap_or_default();
+        return Err(format!("Download failed: {}", error_text));
+    }
+
+    // Go backend returns the data URL directly as a JSON string
+    let data_url: String = resp.json().await
         .map_err(|e| format!("Invalid response: {}", e))?;
 
-    data["base64Data"].as_str()
-        .map(|s| s.to_string())
-        .ok_or("No data returned".to_string())
+    Ok(data_url)
 }

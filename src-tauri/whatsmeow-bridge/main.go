@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -123,10 +124,12 @@ func broadcast(event string, data interface{}) {
 	msg := map[string]interface{}{"event": event, "data": data}
 	msgBytes, _ := json.Marshal(msg)
 
-	wsMutex.RLock()
-	defer wsMutex.RUnlock()
+	wsMutex.Lock()
+	defer wsMutex.Unlock()
 	for conn := range wsClients {
-		conn.WriteMessage(websocket.TextMessage, msgBytes)
+		if err := conn.WriteMessage(websocket.TextMessage, msgBytes); err != nil {
+			log.Printf("Error broadcasting to client: %v", err)
+		}
 	}
 }
 
@@ -162,11 +165,14 @@ func handleInitSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client = whatsmeow.NewClient(device, waLog.Stdout("Client", "INFO", true))
-	client.AddEventHandler(eventHandler)
+	// Create new client if needed
+	if client == nil {
+		client = whatsmeow.NewClient(device, waLog.Stdout("Client", "INFO", true))
+		client.AddEventHandler(eventHandler)
+	}
 
 	if client.Store.ID == nil {
-		// Need QR login
+		// Need QR login - no stored session
 		qrChan, _ := client.GetQRChannel(context.Background())
 		go func() {
 			for evt := range qrChan {
@@ -187,22 +193,41 @@ func handleInitSession(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(map[string]string{"status": "qr_pending"})
 	} else {
-		// Already logged in
+		// Have stored session - try to connect and verify
+		log.Println("Found stored session, attempting to connect...")
 		if err := client.Connect(); err != nil {
-			w.WriteHeader(500)
-			json.NewEncoder(w).Encode(map[string]string{"status": "error", "error": err.Error()})
+			// Connection failed - session might be invalid
+			log.Printf("Connect failed: %v - cleaning up session", err)
+			client.Store.Delete(context.Background())
+			client = nil
+			// Re-init to get new QR
+			json.NewEncoder(w).Encode(map[string]string{"status": "qr_pending"})
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]string{"status": "connected"})
+
+		// Wait briefly to see if we get logged out event
+		// WhatsApp will send 401 quickly if session is invalid
+		time.Sleep(2 * time.Second)
+
+		// Check if still connected and authenticated
+		if client != nil && client.IsConnected() && client.Store.ID != nil {
+			json.NewEncoder(w).Encode(map[string]string{"status": "connected"})
+		} else {
+			// Session was invalidated during connect
+			log.Println("Session invalidated - needs new QR")
+			json.NewEncoder(w).Encode(map[string]string{"status": "qr_pending"})
+		}
 	}
 }
 
 func handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	status := "disconnected"
-	if client != nil && client.IsConnected() {
+	if client != nil && client.IsConnected() && client.Store.ID != nil {
+		// Fully connected and authenticated
 		status = "connected"
 	} else if client != nil && client.Store.ID == nil {
+		// Client exists but needs QR login
 		status = "qr_pending"
 	}
 	json.NewEncoder(w).Encode(map[string]string{"status": status})
@@ -220,6 +245,44 @@ func handleLogout(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
+// syncContactNames fetches contact names from WhatsApp store and updates chat names
+func syncContactNames() {
+	if client == nil || client.Store == nil {
+		return
+	}
+
+	contacts, err := client.Store.Contacts.GetAllContacts(context.Background())
+	if err != nil {
+		log.Printf("Failed to get contacts: %v", err)
+		return
+	}
+
+	if len(contacts) == 0 {
+		return
+	}
+
+	contactMap := make(map[string]string)
+	for jid, info := range contacts {
+		name := ""
+		if info.PushName != "" {
+			name = info.PushName
+		} else if info.FullName != "" {
+			name = info.FullName
+		} else if info.FirstName != "" {
+			name = info.FirstName
+		}
+		if name != "" {
+			contactMap[jid.String()] = name
+		}
+	}
+
+	if len(contactMap) > 0 {
+		chatStore.UpdateContactNames(contactMap)
+		log.Printf("Synced %d contact names", len(contactMap))
+		broadcast("chats_update", chatStore.GetAllChats())
+	}
+}
+
 // ==================== Event Handler ====================
 
 func eventHandler(evt interface{}) {
@@ -229,26 +292,7 @@ func eventHandler(evt interface{}) {
 		broadcast("session_status", map[string]string{"status": "connected"})
 
 		// Fetch contacts from client store and update chat names
-		go func() {
-			if client != nil && client.Store != nil {
-				contacts, err := client.Store.Contacts.GetAllContacts(context.Background())
-				if err == nil && len(contacts) > 0 {
-					contactMap := make(map[string]string)
-					for jid, info := range contacts {
-						if info.PushName != "" {
-							contactMap[jid.String()] = info.PushName
-						} else if info.FullName != "" {
-							contactMap[jid.String()] = info.FullName
-						} else if info.FirstName != "" {
-							contactMap[jid.String()] = info.FirstName
-						}
-					}
-					chatStore.UpdateContactNames(contactMap)
-					log.Printf("Updated %d contact names", len(contactMap))
-					broadcast("chats_update", chatStore.GetAllChats())
-				}
-			}
-		}()
+		go syncContactNames()
 
 	case *events.Disconnected:
 		log.Println("Disconnected from WhatsApp")
@@ -278,6 +322,8 @@ func eventHandler(evt interface{}) {
 func handleIncomingMessage(msg *events.Message) {
 	jid := msg.Info.Chat.String()
 	text := extractMessageText(msg.Message)
+	mediaType := getMediaType(msg.Message)
+	mediaUrl := getThumbnailBase64(msg.Message)
 
 	chatMsg := ChatMessage{
 		ID:        msg.Info.ID,
@@ -286,11 +332,39 @@ func handleIncomingMessage(msg *events.Message) {
 		Time:      msg.Info.Timestamp.Format("15:04"),
 		Timestamp: uint64(msg.Info.Timestamp.Unix()),
 		IsRead:    msg.Info.IsFromMe,
+		MediaType: mediaType,
+		MediaURL:  mediaUrl,
+		MediaInfo: EncodeMediaInfo(msg.Message),
 	}
 
 	chatStore.AddMessage(jid, chatMsg, msg.Info)
 	broadcast("chats_update", chatStore.GetAllChats())
 	broadcast("new_message", map[string]interface{}{"jid": jid, "message": chatMsg})
+}
+
+// Rate limiting for chat updates
+var (
+	updateMutex sync.Mutex
+	updateTimer *time.Timer
+)
+
+func scheduleChatsUpdate() {
+	updateMutex.Lock()
+	defer updateMutex.Unlock()
+
+	if updateTimer != nil {
+		return // Update already scheduled
+	}
+
+	updateTimer = time.AfterFunc(2*time.Second, func() {
+		updateMutex.Lock()
+		updateTimer = nil
+		updateMutex.Unlock()
+
+		log.Println("Running scheduled updates...")
+		syncContactNames()
+		broadcast("chats_update", chatStore.GetAllChats())
+	})
 }
 
 func handleHistorySync(evt *events.HistorySync) {
@@ -309,6 +383,8 @@ func handleHistorySync(evt *events.HistorySync) {
 			text := extractMessageText(webMsg.GetMessage())
 			isMe := webMsg.GetKey().GetFromMe()
 			ts := webMsg.GetMessageTimestamp()
+			mediaType := getMediaType(webMsg.GetMessage())
+			mediaUrl := getThumbnailBase64(webMsg.GetMessage())
 
 			chatMsg := ChatMessage{
 				ID:        webMsg.GetKey().GetID(),
@@ -316,11 +392,16 @@ func handleHistorySync(evt *events.HistorySync) {
 				IsMe:      isMe,
 				Timestamp: ts,
 				IsRead:    true,
+				MediaType: mediaType,
+				MediaURL:  mediaUrl,
+				MediaInfo: EncodeMediaInfo(webMsg.GetMessage()),
 			}
 			chatStore.AddHistoryMessage(jid, name, chatMsg)
 		}
 	}
-	broadcast("chats_update", chatStore.GetAllChats())
+
+	// Schedule update instead of broadcasting immediately
+	scheduleChatsUpdate()
 }
 
 // ==================== Chat/Message Handlers ====================
@@ -416,8 +497,107 @@ func handleSendMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement media download
-	http.Error(w, "Not implemented yet", 501)
+	w.Header().Set("Content-Type", "application/json")
+
+	var req struct {
+		MessageID string `json:"messageId"`
+		MediaInfo string `json:"mediaInfo"` // Base64-encoded protobuf
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	if client == nil || !client.IsConnected() {
+		w.WriteHeader(503)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Not connected"})
+		return
+	}
+
+	if req.MediaInfo == "" {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "No media info provided"})
+		return
+	}
+
+	// Decode the base64-encoded protobuf
+	msg, err := DecodeMediaInfo(req.MediaInfo)
+	if err != nil {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Invalid media info: " + err.Error()})
+		return
+	}
+	if msg == nil {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Empty media info"})
+		return
+	}
+
+	// Identify media type and downloadable content
+	var downloadable whatsmeow.DownloadableMessage
+	var mimeType string
+
+	if msg.ImageMessage != nil {
+		downloadable = msg.ImageMessage
+		mimeType = "image/jpeg"
+		if msg.ImageMessage.Mimetype != nil {
+			mimeType = *msg.ImageMessage.Mimetype
+		}
+	} else if msg.VideoMessage != nil {
+		downloadable = msg.VideoMessage
+		mimeType = "video/mp4"
+		if msg.VideoMessage.Mimetype != nil {
+			mimeType = *msg.VideoMessage.Mimetype
+		}
+	} else if msg.AudioMessage != nil {
+		downloadable = msg.AudioMessage
+		mimeType = "audio/ogg"
+		if msg.AudioMessage.Mimetype != nil {
+			mimeType = *msg.AudioMessage.Mimetype
+		}
+	} else if msg.DocumentMessage != nil {
+		downloadable = msg.DocumentMessage
+		mimeType = "application/octet-stream"
+		if msg.DocumentMessage.Mimetype != nil {
+			mimeType = *msg.DocumentMessage.Mimetype
+		}
+	} else if msg.StickerMessage != nil {
+		downloadable = msg.StickerMessage
+		mimeType = "image/webp"
+		if msg.StickerMessage.Mimetype != nil {
+			mimeType = *msg.StickerMessage.Mimetype
+		}
+	} else {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Unsupported media type"})
+		return
+	}
+
+	// Retry download up to 3 times
+	var data []byte
+	var downloadErr error
+	for i := 0; i < 3; i++ {
+		data, downloadErr = client.Download(context.Background(), downloadable)
+		if downloadErr == nil {
+			break
+		}
+		log.Printf("Download failed (attempt %d/3): %v", i+1, downloadErr)
+		time.Sleep(time.Second)
+	}
+
+	if downloadErr != nil {
+		log.Printf("Failed to download media after retries: %v", downloadErr)
+		w.WriteHeader(500)
+		json.NewEncoder(w).Encode(map[string]string{"error": downloadErr.Error()})
+		return
+	}
+
+	// Return as base64 data URL
+	base64Data := base64.StdEncoding.EncodeToString(data)
+	dataURL := fmt.Sprintf("data:%s;base64,%s", mimeType, base64Data)
+
+	json.NewEncoder(w).Encode(dataURL)
 }
 
 // ==================== Utility Functions ====================

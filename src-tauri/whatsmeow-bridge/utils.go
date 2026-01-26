@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -133,6 +134,9 @@ func extractNumber(jid string) string {
 
 // getMediaType determines media type from message
 func getMediaType(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
 	if msg.ImageMessage != nil {
 		return "image"
 	}
@@ -147,6 +151,45 @@ func getMediaType(msg *waE2E.Message) string {
 	}
 	if msg.StickerMessage != nil {
 		return "sticker"
+	}
+	// Handle wrapped messages
+	if msg.ViewOnceMessage != nil && msg.ViewOnceMessage.Message != nil {
+		return getMediaType(msg.ViewOnceMessage.Message)
+	}
+	if msg.ViewOnceMessageV2 != nil && msg.ViewOnceMessageV2.Message != nil {
+		return getMediaType(msg.ViewOnceMessageV2.Message)
+	}
+	if msg.EphemeralMessage != nil && msg.EphemeralMessage.Message != nil {
+		return getMediaType(msg.EphemeralMessage.Message)
+	}
+	return ""
+}
+
+// getThumbnailBase64 extracts JPEG thumbnail and returns as base64 data URL
+func getThumbnailBase64(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
+
+	var thumbnail []byte
+
+	if msg.ImageMessage != nil && msg.ImageMessage.JPEGThumbnail != nil {
+		thumbnail = msg.ImageMessage.JPEGThumbnail
+	} else if msg.VideoMessage != nil && msg.VideoMessage.JPEGThumbnail != nil {
+		thumbnail = msg.VideoMessage.JPEGThumbnail
+	} else if msg.StickerMessage != nil && len(msg.StickerMessage.PngThumbnail) > 0 {
+		// Stickers usually have PNG thumbnail
+		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(msg.StickerMessage.PngThumbnail)
+	} else if msg.ViewOnceMessage != nil && msg.ViewOnceMessage.Message != nil {
+		return getThumbnailBase64(msg.ViewOnceMessage.Message)
+	} else if msg.ViewOnceMessageV2 != nil && msg.ViewOnceMessageV2.Message != nil {
+		return getThumbnailBase64(msg.ViewOnceMessageV2.Message)
+	} else if msg.EphemeralMessage != nil && msg.EphemeralMessage.Message != nil {
+		return getThumbnailBase64(msg.EphemeralMessage.Message)
+	}
+
+	if len(thumbnail) > 0 {
+		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(thumbnail)
 	}
 	return ""
 }
