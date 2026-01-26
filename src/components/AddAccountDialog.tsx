@@ -28,22 +28,22 @@ export function AddAccountDialog({ open, onOpenChange, onSuccess }: AddAccountDi
     const startSession = async () => {
       try {
         setStatus("connecting");
-        
+
         // Listen for QR code events from Rust
         unlistenQr = await listen<string>('qr_code', (event) => {
-            console.log('QR Received:', event.payload);
-            setQrCode(event.payload);
-            setStatus("scan_qr");
+          console.log('QR Received:', event.payload);
+          setQrCode(event.payload);
+          setStatus("scan_qr");
         });
 
         // Listen for connection status
         unlistenStatus = await listen<string>('session_status', (event) => {
-            console.log('Status:', event.payload);
-            setStatus(event.payload);
-            if (event.payload === 'connected') {
-                onSuccess();
-                onOpenChange(false);
-            }
+          console.log('Status:', event.payload);
+          setStatus(event.payload);
+          if (event.payload === 'connected') {
+            onSuccess();
+            onOpenChange(false);
+          }
         });
 
         // Initialize session in backend
@@ -78,6 +78,17 @@ export function AddAccountDialog({ open, onOpenChange, onSuccess }: AddAccountDi
               <Loader2 className="h-8 w-8 animate-spin text-primary" />
               <p className="text-sm text-muted-foreground">Generating QR Code...</p>
             </div>
+          ) : status === "logging_out" || status === "session_invalid" ? (
+            <div className="flex flex-col items-center gap-2">
+              <Loader2 className="h-8 w-8 animate-spin text-orange-500" />
+              <p className="text-sm text-muted-foreground">Cleaning up previous session...</p>
+              <p className="text-xs text-muted-foreground">Please wait, QR code will appear shortly</p>
+            </div>
+          ) : status === "disconnected" ? (
+            <div className="flex flex-col items-center gap-2">
+              <Loader2 className="h-8 w-8 animate-spin text-primary" />
+              <p className="text-sm text-muted-foreground">Reconnecting...</p>
+            </div>
           ) : status === "scan_qr" && qrCode ? (
             <div className="bg-white p-4 rounded-lg shadow-sm">
               <QRCodeSVG value={qrCode} size={256} />
@@ -86,12 +97,12 @@ export function AddAccountDialog({ open, onOpenChange, onSuccess }: AddAccountDi
             <div className="text-green-600 font-medium">Successfully Connected!</div>
           ) : (
             <div className="flex flex-col items-center gap-2">
-                 <div className="text-red-500 font-medium">Failed to generate QR code</div>
-                 <p className="text-xs text-muted-foreground">Backend Error</p>
-                 <p className="text-xs text-muted-foreground">Error details: {status}</p>
+              <div className="text-red-500 font-medium">Failed to generate QR code</div>
+              <p className="text-xs text-muted-foreground">Backend Error</p>
+              <p className="text-xs text-muted-foreground">Error details: {status}</p>
             </div>
           )}
-          
+
           <div className="text-xs text-muted-foreground text-center max-w-xs">
             Status: <span className="font-mono">{status}</span>
           </div>

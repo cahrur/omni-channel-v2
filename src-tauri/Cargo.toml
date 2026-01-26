@@ -23,7 +23,7 @@ tauri = { version = "2.9.5", features = [] }
 tauri-plugin-log = "2"
 reqwest = { version = "0.11", features = ["json", "blocking", "multipart"] }
 dotenv = "0.15"
-whatsapp-rust = { version = "0.2.0", features = ["default"] }
+whatsapp-rust = { version = "0.2.0", features = ["default", "sqlite-storage"] }
 whatsapp-rust-tokio-transport = "0.2.0"
 whatsapp-rust-ureq-http-client = "0.2.0"
 wacore = "0.2.0"

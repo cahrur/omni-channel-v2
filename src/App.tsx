@@ -50,7 +50,19 @@ function App() {
           setHasAccounts(true);
           setCurrentSessionId("native");
         } else if (event.payload === 'disconnected') {
-          // Don't set hasAccounts to false immediately - might be reconnecting
+          console.log("Session disconnected, resetting UI and re-initializing...");
+          setHasAccounts(false);
+          setCurrentSessionId(null);
+          // Trigger re-init after disconnect (e.g., after logout cleanup completes)
+          invoke("init_session").catch(console.error);
+        } else if (event.payload === 'session_invalid') {
+          console.log("Session invalid (logged out from phone), waiting for cleanup then re-init...");
+          setHasAccounts(false);
+          setCurrentSessionId(null);
+          // Don't call init_session here - it will be called after cleanup completes
+        } else if (event.payload === 'logging_out') {
+          console.log("Session logging out, waiting for cleanup...");
+          // Don't do anything yet, wait for 'disconnected'
         }
       });
     };
@@ -93,10 +105,10 @@ function App() {
     setIsAuthenticated(true);
     const expiryDate = new Date();
     expiryDate.setDate(expiryDate.getDate() + 30);
-    
+
     localStorage.setItem(AUTH_TOKEN_KEY, "valid_token_mock");
     localStorage.setItem(AUTH_EXPIRY_KEY, expiryDate.getTime().toString());
-    
+
     checkActiveSessions();
   };
 
@@ -116,8 +128,8 @@ function App() {
 
   return (
     <>
-      <AddAccountDialog 
-        open={showAddAccount} 
+      <AddAccountDialog
+        open={showAddAccount}
         onOpenChange={setShowAddAccount}
         onSuccess={handleAccountAdded}
       />
