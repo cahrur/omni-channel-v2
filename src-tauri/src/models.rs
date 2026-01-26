@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
-use whatsapp_rust::Client as WhatsappClient;
+use std::sync::Arc;
+use std::process::Child;
+use std::sync::Mutex;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MediaInfo {
@@ -61,10 +61,6 @@ pub struct ChatData {
     pub is_group: bool,
 }
 
-pub struct WhatsappState {
-    pub client: Arc<Mutex<Option<Arc<WhatsappClient>>>>,
-    pub chats: Arc<Mutex<HashMap<String, ChatData>>>,
-    pub group_names: Arc<Mutex<HashMap<String, String>>>, // Cache nama grup
-    pub contact_names: Arc<Mutex<HashMap<String, String>>>, // Cache nama kontak (dari phonebook)
+pub struct AppState {
+    pub go_backend: Arc<Mutex<Option<Child>>>,
 }
-

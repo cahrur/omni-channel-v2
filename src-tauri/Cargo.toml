@@ -21,24 +21,10 @@ serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.9.5", features = [] }
 tauri-plugin-log = "2"
-reqwest = { version = "0.11", features = ["json", "blocking", "multipart"] }
-dotenv = "0.15"
-whatsapp-rust = { version = "0.2.0", features = ["default", "sqlite-storage"] }
-whatsapp-rust-tokio-transport = "0.2.0"
-whatsapp-rust-ureq-http-client = "0.2.0"
-wacore = "0.2.0"
-wacore-binary = "0.2.0"
-waproto = "0.2.0"
-chrono = "0.4"
-tokio = { version = "1", features = ["full"] }
-anyhow = "1.0"
-dirs = "5.0"
-base64 = "0.22"
-hmac = "0.12"
-sha2 = "0.10"
-aes = "0.8"
-cbc = { version = "0.1", features = ["std"] }
-hkdf = "0.12"
 tauri-plugin-dialog = "2.6.0"
 tauri-plugin-fs = "2.4.5"
-rand = "0.8"
+reqwest = { version = "0.11", features = ["json"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.21"
+futures-util = "0.3"
+chrono = "0.4"
