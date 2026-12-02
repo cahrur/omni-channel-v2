@@ -6,7 +6,7 @@ toolchain go1.24.12
 
 require (
 	github.com/gorilla/mux v1.8.1
-	github.com/gorilla/websocket v1.5.1
+	github.com/gorilla/websocket v1.5.3
 	go.mau.fi/whatsmeow v0.0.0-20260123225751-89be06b020db
 	google.golang.org/protobuf v1.36.11
 	modernc.org/sqlite v1.44.3
